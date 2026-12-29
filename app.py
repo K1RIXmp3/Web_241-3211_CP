@@ -2,6 +2,7 @@ import os
 import csv
 import io
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime
 from functools import wraps
 from pathlib import Path
@@ -32,11 +33,31 @@ app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024  # 30 MB
 
 #  Работа с базой данных
 
+class SQLiteConnection(sqlite3.Connection):
+    """Выполняет общие параметризованные запросы в локальном режиме."""
+
+    def execute(self, sql, parameters=(), /):
+        return super().execute(sql.replace("%s", "?"), parameters)
+
+
+def connect_db():
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(database_url, row_factory=dict_row, connect_timeout=5)
+
+    db = sqlite3.connect(DB_PATH, factory=SQLiteConnection)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
 def get_db():
-    """Возвращает соединение с SQLite для текущего запроса."""
+    """Возвращает соединение с базой данных для текущего запроса."""
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
+        g.db = connect_db()
     return g.db
 
 
@@ -49,23 +70,25 @@ def close_db(error=None):
 
 
 def init_db():
-    """Создаёт таблицы и стартовые данные, if БД пустая"""
-    DATA_DIR.mkdir(exist_ok=True)
+    """Создаёт таблицы и начальные данные в пустой базе."""
+    if not os.environ.get("DATABASE_URL"):
+        DATA_DIR.mkdir(exist_ok=True)
     for folder in (COVERS_FOLDER, AUDIO_FOLDER, AVATARS_FOLDER):
         folder.mkdir(parents=True, exist_ok=True)
 
-    db = sqlite3.connect(DB_PATH)
-    db.row_factory = sqlite3.Row
-
-    with open(BASE_DIR / "schema.sql", "r", encoding="utf-8") as file:
-        db.executescript(file.read())
-
-    users_count = db.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
-    if users_count == 0:
-        seed_db(db)
-
-    db.commit()
-    db.close()
+    with closing(connect_db()) as db, db:
+        if isinstance(db, sqlite3.Connection):
+            db.executescript((BASE_DIR / "schema.sql").read_text(encoding="utf-8"))
+            columns = db.execute("PRAGMA table_info(releases)").fetchall()
+            if not any(column["name"] == "catalog_number" for column in columns):
+                db.execute("ALTER TABLE releases ADD COLUMN catalog_number TEXT")
+        else:
+            # Инициализация таблиц и демоданных выполняется одним процессом за раз.
+            db.execute("SELECT pg_advisory_xact_lock(7945123)")
+            db.execute((BASE_DIR / "schema.postgresql.sql").read_text(encoding="utf-8"))
+            db.execute("SELECT catalog_number FROM releases LIMIT 0")
+        if db.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"] == 0:
+            seed_db(db)
 
 
 def seed_db(db):
@@ -74,23 +97,23 @@ def seed_db(db):
     artist_password = generate_password_hash("artist123")
 
     db.execute(
-        "INSERT INTO users (email, password_hash, role) VALUES (?, ?, ?)",
+        "INSERT INTO users (email, password_hash, role) VALUES (%s, %s, %s)",
         ("admin@example.com", admin_password, "admin"),
     )
     db.execute(
-        "INSERT INTO users (email, password_hash, role) VALUES (?, ?, ?)",
+        "INSERT INTO users (email, password_hash, role) VALUES (%s, %s, %s)",
         ("artist@example.com", artist_password, "artist"),
     )
     artist_user_id = db.execute(
-        "SELECT id FROM users WHERE email = ?", ("artist@example.com",)
+        "SELECT id FROM users WHERE email = %s", ("artist@example.com",)
     ).fetchone()["id"]
 
     db.execute(
-        "INSERT INTO artists (user_id, nickname, full_name, bio) VALUES (?, ?, ?, ?)",
+        "INSERT INTO artists (user_id, nickname, full_name, bio) VALUES (%s, %s, %s, %s)",
         (artist_user_id, "K1RIX", "Осыкин Кирилл Андреевич", "Независимый артист"),
     )
     artist_id = db.execute(
-        "SELECT id FROM artists WHERE user_id = ?", (artist_user_id,)
+        "SELECT id FROM artists WHERE user_id = %s", (artist_user_id,)
     ).fetchone()["id"]
 
     releases = [
@@ -104,7 +127,7 @@ def seed_db(db):
         db.execute(
             """
             INSERT INTO releases (artist_id, title, release_type, description, release_date, status)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s)
             """,
             (artist_id, title, release_type, description, release_date, status),
         )
@@ -117,13 +140,13 @@ def seed_db(db):
         ("Яндекс Музыка", "https://music.yandex.ru"),
     ]
     for name, url in platforms:
-        db.execute("INSERT INTO platforms (name, url) VALUES (?, ?)", (name, url))
+        db.execute("INSERT INTO platforms (name, url) VALUES (%s, %s)", (name, url))
 
     first_release_id = db.execute(
-        "SELECT id FROM releases WHERE title = ?", ("Летний вайб",)
+        "SELECT id FROM releases WHERE title = %s", ("RALLY FUNK",)
     ).fetchone()["id"]
     second_release_id = db.execute(
-        "SELECT id FROM releases WHERE title = ?", ("Ночные города",)
+        "SELECT id FROM releases WHERE title = %s", ("Vibra Diferente",)
     ).fetchone()["id"]
 
     tracks = [
@@ -135,7 +158,7 @@ def seed_db(db):
         db.execute(
             """
             INSERT INTO tracks (release_id, title, duration, genre, status)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s)
             """,
             (release_id, title, duration, genre, status),
         )
@@ -155,7 +178,7 @@ def seed_db(db):
             db.execute(
                 """
                 INSERT INTO listening_statistics (track_id, platform_id, streams_count, report_date)
-                VALUES (?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s)
                 """,
                 (track["id"], platform["id"], value, "2026-05-20"),
             )
@@ -184,7 +207,7 @@ def current_user():
     if "user_id" not in session:
         return None
     return get_db().execute(
-        "SELECT * FROM users WHERE id = ?", (session["user_id"],)
+        "SELECT * FROM users WHERE id = %s", (session["user_id"],)
     ).fetchone()
 
 
@@ -193,7 +216,7 @@ def current_artist():
     if not user:
         return None
     return get_db().execute(
-        "SELECT * FROM artists WHERE user_id = ?", (user["id"],)
+        "SELECT * FROM artists WHERE user_id = %s", (user["id"],)
     ).fetchone()
 
 
@@ -247,19 +270,21 @@ def register():
             return render_template("register.html")
 
         db = get_db()
-        exists = db.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-        if exists:
+        user = db.execute(
+            """
+            INSERT INTO users (email, password_hash, role) VALUES (%s, %s, %s)
+            ON CONFLICT (email) DO NOTHING
+            RETURNING id
+            """,
+            (email, generate_password_hash(password), "artist"),
+        ).fetchone()
+        if user is None:
             flash("Пользователь с таким email уже существует", "danger")
             return render_template("register.html")
 
         db.execute(
-            "INSERT INTO users (email, password_hash, role) VALUES (?, ?, ?)",
-            (email, generate_password_hash(password), "artist"),
-        )
-        user_id = db.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
-        db.execute(
-            "INSERT INTO artists (user_id, nickname, full_name) VALUES (?, ?, ?)",
-            (user_id, nickname, full_name),
+            "INSERT INTO artists (user_id, nickname, full_name) VALUES (%s, %s, %s)",
+            (user["id"], nickname, full_name),
         )
         db.commit()
         flash("Регистрация выполнена. Теперь можно войти", "success")
@@ -273,7 +298,7 @@ def login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
-        user = get_db().execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        user = get_db().execute("SELECT * FROM users WHERE email = %s", (email,)).fetchone()
 
         if not user or not check_password_hash(user["password_hash"], password):
             flash("Неверный email или пароль", "danger")
@@ -306,10 +331,24 @@ def index():
         FROM releases
         JOIN artists ON releases.artist_id = artists.id
         WHERE releases.status = 'Опубликован'
-        ORDER BY releases.release_date DESC
+        ORDER BY releases.release_date DESC NULLS LAST
         """
     ).fetchall()
     return render_template("public.html", releases=releases)
+
+
+@app.get("/healthz")
+def health():
+    database_errors = (sqlite3.Error,)
+    if os.environ.get("DATABASE_URL"):
+        from psycopg import Error
+
+        database_errors = (Error,)
+    try:
+        get_db().execute("SELECT 1").fetchone()
+    except database_errors:
+        return {"status": "unavailable"}, 503
+    return {"status": "ok"}
 
 
 @app.route("/dashboard")
@@ -323,7 +362,7 @@ def dashboard():
         releases_filter = ""
         params = []
     else:
-        releases_filter = "WHERE artist_id = ?"
+        releases_filter = "WHERE artist_id = %s"
         params = [artist["id"]]
 
     releases_count = db.execute(
@@ -334,7 +373,7 @@ def dashboard():
         SELECT COUNT(*) AS count
         FROM tracks
         JOIN releases ON tracks.release_id = releases.id
-        """ + ("" if user["role"] == "admin" else "WHERE releases.artist_id = ?"),
+        """ + ("" if user["role"] == "admin" else "WHERE releases.artist_id = %s"),
         [] if user["role"] == "admin" else [artist["id"]],
     ).fetchone()["count"]
     streams_count = db.execute(
@@ -343,7 +382,7 @@ def dashboard():
         FROM listening_statistics
         JOIN tracks ON listening_statistics.track_id = tracks.id
         JOIN releases ON tracks.release_id = releases.id
-        """ + ("" if user["role"] == "admin" else "WHERE releases.artist_id = ?"),
+        """ + ("" if user["role"] == "admin" else "WHERE releases.artist_id = %s"),
         [] if user["role"] == "admin" else [artist["id"]],
     ).fetchone()["total"]
     platforms_count = db.execute("SELECT COUNT(*) AS count FROM platforms").fetchone()["count"]
@@ -351,8 +390,8 @@ def dashboard():
     recent_releases = db.execute(
         """
         SELECT * FROM releases
-        """ + ("" if user["role"] == "admin" else "WHERE artist_id = ?") +
-        " ORDER BY release_date DESC LIMIT 5",
+        """ + ("" if user["role"] == "admin" else "WHERE artist_id = %s") +
+        " ORDER BY release_date DESC NULLS LAST LIMIT 5",
         [] if user["role"] == "admin" else [artist["id"]],
     ).fetchall()
 
@@ -385,10 +424,10 @@ def profile():
         avatar_file = request.files.get("avatar")
         avatar_name = save_uploaded_file(avatar_file, AVATARS_FOLDER, ALLOWED_IMAGE_EXTENSIONS)
 
-        db.execute("UPDATE users SET email = ? WHERE id = ?", (email, user["id"]))
+        db.execute("UPDATE users SET email = %s WHERE id = %s", (email, user["id"]))
         if new_password:
             db.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
+                "UPDATE users SET password_hash = %s WHERE id = %s",
                 (generate_password_hash(new_password), user["id"]),
             )
 
@@ -397,19 +436,19 @@ def profile():
                 db.execute(
                     """
                     UPDATE artists
-                    SET nickname = ?, full_name = ?, bio = ?, avatar = ?
-                    WHERE id = ?
+                    SET nickname = %s, full_name = %s, bio = %s, avatar = %s
+                    WHERE id = %s
                     """,
                     (nickname, full_name, bio, avatar_name, artist["id"]),
                 )
             else:
                 db.execute(
-                    "UPDATE artists SET nickname = ?, full_name = ?, bio = ? WHERE id = ?",
+                    "UPDATE artists SET nickname = %s, full_name = %s, bio = %s WHERE id = %s",
                     (nickname, full_name, bio, artist["id"]),
                 )
         else:
             db.execute(
-                "INSERT INTO artists (user_id, nickname, full_name, bio, avatar) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO artists (user_id, nickname, full_name, bio, avatar) VALUES (%s, %s, %s, %s, %s)",
                 (user["id"], nickname, full_name, bio, avatar_name),
             )
 
@@ -443,19 +482,26 @@ def releases():
     if not user:
         query += " AND releases.status = 'Опубликован'"
     elif user["role"] != "admin":
-        query += " AND releases.artist_id = ?"
+        query += " AND releases.artist_id = %s"
         params.append(artist["id"])
 
     if search:
-        query += " AND releases.title LIKE ?"
-        params.append(f"%{search}%")
+        query += " AND (LOWER(releases.title) LIKE LOWER(%s) OR releases.catalog_number = %s)"
+        params.extend((f"%{search}%", search))
     if status:
-        query += " AND releases.status = ?"
+        query += " AND releases.status = %s"
         params.append(status)
 
-    query += " GROUP BY releases.id ORDER BY releases.release_date DESC"
+    query += " GROUP BY releases.id, artists.nickname ORDER BY releases.release_date DESC NULLS LAST"
     release_rows = db.execute(query, params).fetchall()
     return render_template("releases.html", releases=release_rows, search=search, status=status)
+
+
+def read_catalog_number():
+    value = request.form.get("catalog_number", "").strip()
+    if len(value) > 40:
+        abort(400, "Каталожный номер должен содержать не более 40 символов.")
+    return value or None
 
 
 @app.route("/releases/new", methods=("GET", "POST"))
@@ -469,11 +515,13 @@ def release_create():
 
     if request.method == "POST":
         db = get_db()
+        catalog_number = read_catalog_number()
         cover_name = save_uploaded_file(request.files.get("cover_image"), COVERS_FOLDER, ALLOWED_IMAGE_EXTENSIONS)
         db.execute(
             """
-            INSERT INTO releases (artist_id, title, release_type, description, cover_image, release_date, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO releases (artist_id, title, release_type, description, cover_image, release_date, status,
+                                  catalog_number)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 artist["id"],
@@ -483,6 +531,7 @@ def release_create():
                 cover_name,
                 request.form.get("release_date") or None,
                 request.form.get("status"),
+                catalog_number,
             ),
         )
         db.commit()
@@ -500,7 +549,7 @@ def release_detail(release_id):
         SELECT releases.*, artists.nickname AS artist_name
         FROM releases
         JOIN artists ON releases.artist_id = artists.id
-        WHERE releases.id = ?
+        WHERE releases.id = %s
         """,
         (release_id,),
     ).fetchone()
@@ -509,7 +558,7 @@ def release_detail(release_id):
     if release["status"] != "Опубликован" and not can_edit_release(release):
         abort(403)
 
-    tracks = db.execute("SELECT * FROM tracks WHERE release_id = ? ORDER BY id", (release_id,)).fetchall()
+    tracks = db.execute("SELECT * FROM tracks WHERE release_id = %s ORDER BY id", (release_id,)).fetchall()
     platforms = db.execute("SELECT * FROM platforms ORDER BY name").fetchall()
     stats = db.execute(
         """
@@ -517,7 +566,7 @@ def release_detail(release_id):
         FROM listening_statistics
         JOIN tracks ON listening_statistics.track_id = tracks.id
         JOIN platforms ON listening_statistics.platform_id = platforms.id
-        WHERE tracks.release_id = ?
+        WHERE tracks.release_id = %s
         ORDER BY report_date DESC
         """,
         (release_id,),
@@ -536,47 +585,33 @@ def release_detail(release_id):
 @login_required
 def release_edit(release_id):
     db = get_db()
-    release = db.execute("SELECT * FROM releases WHERE id = ?", (release_id,)).fetchone()
+    release = db.execute("SELECT * FROM releases WHERE id = %s", (release_id,)).fetchone()
     if not release:
         abort(404)
     if not can_edit_release(release):
         abort(403)
 
     if request.method == "POST":
+        catalog_number = read_catalog_number() if "catalog_number" in request.form else release["catalog_number"]
         cover_name = save_uploaded_file(request.files.get("cover_image"), COVERS_FOLDER, ALLOWED_IMAGE_EXTENSIONS)
-        if cover_name:
-            db.execute(
-                """
-                UPDATE releases
-                SET title = ?, release_type = ?, description = ?, cover_image = ?, release_date = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    request.form.get("title"),
-                    request.form.get("release_type"),
-                    request.form.get("description"),
-                    cover_name,
-                    request.form.get("release_date") or None,
-                    request.form.get("status"),
-                    release_id,
-                ),
-            )
-        else:
-            db.execute(
-                """
-                UPDATE releases
-                SET title = ?, release_type = ?, description = ?, release_date = ?, status = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    request.form.get("title"),
-                    request.form.get("release_type"),
-                    request.form.get("description"),
-                    request.form.get("release_date") or None,
-                    request.form.get("status"),
-                    release_id,
-                ),
-            )
+        db.execute(
+            """
+            UPDATE releases
+            SET title = %s, release_type = %s, description = %s, cover_image = COALESCE(%s, cover_image),
+                release_date = %s, status = %s, catalog_number = %s, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+            """,
+            (
+                request.form.get("title"),
+                request.form.get("release_type"),
+                request.form.get("description"),
+                cover_name,
+                request.form.get("release_date") or None,
+                request.form.get("status"),
+                catalog_number,
+                release_id,
+            ),
+        )
         db.commit()
         flash("Релиз обновлён", "success")
         return redirect(url_for("release_detail", release_id=release_id))
@@ -588,12 +623,12 @@ def release_edit(release_id):
 @login_required
 def release_delete(release_id):
     db = get_db()
-    release = db.execute("SELECT * FROM releases WHERE id = ?", (release_id,)).fetchone()
+    release = db.execute("SELECT * FROM releases WHERE id = %s", (release_id,)).fetchone()
     if not release:
         abort(404)
     if not can_edit_release(release):
         abort(403)
-    db.execute("DELETE FROM releases WHERE id = ?", (release_id,))
+    db.execute("DELETE FROM releases WHERE id = %s", (release_id,))
     db.commit()
     flash("Релиз удалён", "info")
     return redirect(url_for("releases"))
@@ -605,7 +640,7 @@ def release_delete(release_id):
 @login_required
 def track_create(release_id):
     db = get_db()
-    release = db.execute("SELECT * FROM releases WHERE id = ?", (release_id,)).fetchone()
+    release = db.execute("SELECT * FROM releases WHERE id = %s", (release_id,)).fetchone()
     if not release:
         abort(404)
     if not can_edit_release(release):
@@ -616,7 +651,7 @@ def track_create(release_id):
         db.execute(
             """
             INSERT INTO tracks (release_id, title, duration, genre, audio_file, lyrics, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 release_id,
@@ -639,10 +674,10 @@ def track_create(release_id):
 @login_required
 def track_edit(track_id):
     db = get_db()
-    track = db.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    track = db.execute("SELECT * FROM tracks WHERE id = %s", (track_id,)).fetchone()
     if not track:
         abort(404)
-    release = db.execute("SELECT * FROM releases WHERE id = ?", (track["release_id"],)).fetchone()
+    release = db.execute("SELECT * FROM releases WHERE id = %s", (track["release_id"],)).fetchone()
     if not can_edit_release(release):
         abort(403)
 
@@ -651,7 +686,7 @@ def track_edit(track_id):
         if audio_name:
             db.execute(
                 """
-                UPDATE tracks SET title = ?, duration = ?, genre = ?, audio_file = ?, lyrics = ?, status = ? WHERE id = ?
+                UPDATE tracks SET title = %s, duration = %s, genre = %s, audio_file = %s, lyrics = %s, status = %s WHERE id = %s
                 """,
                 (
                     request.form.get("title"),
@@ -666,7 +701,7 @@ def track_edit(track_id):
         else:
             db.execute(
                 """
-                UPDATE tracks SET title = ?, duration = ?, genre = ?, lyrics = ?, status = ? WHERE id = ?
+                UPDATE tracks SET title = %s, duration = %s, genre = %s, lyrics = %s, status = %s WHERE id = %s
                 """,
                 (
                     request.form.get("title"),
@@ -688,13 +723,13 @@ def track_edit(track_id):
 @login_required
 def track_delete(track_id):
     db = get_db()
-    track = db.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    track = db.execute("SELECT * FROM tracks WHERE id = %s", (track_id,)).fetchone()
     if not track:
         abort(404)
-    release = db.execute("SELECT * FROM releases WHERE id = ?", (track["release_id"],)).fetchone()
+    release = db.execute("SELECT * FROM releases WHERE id = %s", (track["release_id"],)).fetchone()
     if not can_edit_release(release):
         abort(403)
-    db.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+    db.execute("DELETE FROM tracks WHERE id = %s", (track_id,))
     db.commit()
     flash("Трек удалён", "info")
     return redirect(url_for("release_detail", release_id=release["id"]))
@@ -708,7 +743,7 @@ def platforms():
     db = get_db()
     if request.method == "POST":
         db.execute(
-            "INSERT INTO platforms (name, url) VALUES (?, ?)",
+            "INSERT INTO platforms (name, url) VALUES (%s, %s)",
             (request.form.get("name"), request.form.get("url")),
         )
         db.commit()
@@ -722,7 +757,7 @@ def platforms():
 @app.route("/platforms/<int:platform_id>/delete", methods=("POST",))
 @login_required
 def platform_delete(platform_id):
-    get_db().execute("DELETE FROM platforms WHERE id = ?", (platform_id,))
+    get_db().execute("DELETE FROM platforms WHERE id = %s", (platform_id,))
     get_db().commit()
     flash("Площадка удалена", "info")
     return redirect(url_for("platforms"))
@@ -737,17 +772,17 @@ def statistic_add():
     streams_count = request.form.get("streams_count") or 0
     report_date = request.form.get("report_date") or date.today().isoformat()
 
-    track = db.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+    track = db.execute("SELECT * FROM tracks WHERE id = %s", (track_id,)).fetchone()
     if not track:
         abort(404)
-    release = db.execute("SELECT * FROM releases WHERE id = ?", (track["release_id"],)).fetchone()
+    release = db.execute("SELECT * FROM releases WHERE id = %s", (track["release_id"],)).fetchone()
     if not can_edit_release(release):
         abort(403)
 
     db.execute(
         """
         INSERT INTO listening_statistics (track_id, platform_id, streams_count, report_date)
-        VALUES (?, ?, ?, ?)
+        VALUES (%s, %s, %s, %s)
         """,
         (track_id, platform_id, streams_count, report_date),
     )
@@ -765,7 +800,7 @@ def analytics():
     where = ""
     params = []
     if user["role"] != "admin":
-        where = "WHERE releases.artist_id = ?"
+        where = "WHERE releases.artist_id = %s"
         params = [artist["id"]]
 
     totals = db.execute(
@@ -833,7 +868,7 @@ def export_releases_csv():
     where = ""
     params = []
     if user["role"] != "admin":
-        where = "WHERE releases.artist_id = ?"
+        where = "WHERE releases.artist_id = %s"
         params = [artist["id"]]
 
     rows = db.execute(
@@ -846,8 +881,8 @@ def export_releases_csv():
         LEFT JOIN tracks ON tracks.release_id = releases.id
         LEFT JOIN listening_statistics ON listening_statistics.track_id = tracks.id
         {where}
-        GROUP BY releases.id
-        ORDER BY releases.release_date DESC
+        GROUP BY releases.id, artists.nickname
+        ORDER BY releases.release_date DESC NULLS LAST
         """,
         params,
     ).fetchall()
@@ -882,7 +917,7 @@ def admin_users():
     if request.method == "POST":
         user_id = request.form.get("user_id")
         role = request.form.get("role")
-        db.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+        db.execute("UPDATE users SET role = %s WHERE id = %s", (role, user_id))
         db.commit()
         flash("Роль пользователя обновлена", "success")
         return redirect(url_for("admin_users"))
@@ -913,4 +948,4 @@ def not_found(error):
 init_db()
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run()

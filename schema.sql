@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS releases (
     status TEXT NOT NULL DEFAULT 'Черновик',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    catalog_number TEXT,
     FOREIGN KEY (artist_id) REFERENCES artists (id) ON DELETE CASCADE
 );
 

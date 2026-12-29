@@ -1,0 +1,5 @@
+Dockerfile text eol=lf
+docker-compose.yaml text eol=lf
+docker/*.sh text eol=lf
+docker-compose.stage.yaml text eol=lf
+ci/*.sh text eol=lf

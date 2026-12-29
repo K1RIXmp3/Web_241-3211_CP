@@ -1,0 +1,50 @@
+services:
+  db:
+    image: postgres:19.0-trixie
+    environment:
+      POSTGRES_DB: mrm
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}
+      MRM_DB_PASSWORD: ${MRM_DB_PASSWORD:?Set MRM_DB_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./docker/01-create-app-role.sh:/docker-entrypoint-initdb.d/01-create-app-role.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "mrm"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  migrate:
+    image: music-release-manager:lab8
+    pull_policy: never
+    environment: &postgres_app
+      DATABASE_URL: postgresql://mrm_app@db:5432/mrm
+      PGPASSWORD: ${MRM_DB_PASSWORD:?Set MRM_DB_PASSWORD in .env}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "alembic", "-c", "db/alembic.ini", "upgrade", "head"]
+    healthcheck:
+      disable: true
+
+  app:
+    image: music-release-manager:lab8
+    build: .
+    environment:
+      <<: *postgres_app
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${MRM_BIND:-127.0.0.1}:${MRM_PORT:-8001}:8000"
+    volumes:
+      - uploads:/app/static/uploads
+    logging:
+      driver: local
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  uploads:

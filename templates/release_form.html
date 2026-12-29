@@ -6,6 +6,9 @@
         <label>Название релиза</label>
         <input type="text" name="title" required value="{{ release.title if release else '' }}">
 
+        <label>Каталожный номер</label>
+        <input type="text" name="catalog_number" maxlength="40" value="{{ (release.catalog_number or '') if release else '' }}">
+
         <label>Тип релиза</label>
         <select name="release_type" required>
             {% for item in ['Сингл', 'EP', 'Альбом'] %}

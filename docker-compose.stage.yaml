@@ -1,0 +1,4 @@
+services:
+  app:
+    build: !reset null
+    image: ${MRM_STAGE_IMAGE:?Set MRM_STAGE_IMAGE to the published image digest}

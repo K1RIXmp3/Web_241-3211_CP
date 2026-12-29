@@ -14,6 +14,7 @@
         <p><strong>Тип:</strong> {{ release.release_type }}</p>
         <p><strong>Дата выхода:</strong> {{ release.release_date or '-' }}</p>
         <p><strong>Статус:</strong> {{ release.status }}</p>
+        <p><strong>Каталожный номер:</strong> {{ release.catalog_number or '—' }}</p>
         <p>{{ release.description or 'Описание не заполнено.' }}</p>
     </section>
 

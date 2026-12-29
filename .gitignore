@@ -1,0 +1,11 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+instance/
+.env
+/data/
+/static/uploads/
+.pytest_cache/
+.coverage
+/test-results/
